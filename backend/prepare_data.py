@@ -1,30 +1,46 @@
 """
-prepare_data.py — Olah GeoTIFF Global Solar Atlas (Indonesia) menjadi data statis dashboard.
+prepare_data.py — mengolah GeoTIFF Global Solar Atlas menjadi data statis dashboard.
 
-Pakai:
-    python backend/prepare_data.py <folder_GSA_terekstrak> [frontend/data/indonesia.geojson]
+Pakai:  python backend/prepare_data.py <folder_GSA> [file_geojson]
+Butuh:  pip install -r backend/requirements.txt
 
-Butuh: pip install -r backend/requirements.txt
-
-Keluaran (frontend/data/):
-    provinsi.json       statistik zonal per provinsi (GHI, DNI, DIF, GTI, PVOUT, TEMP, OPTA, PVOUT bulanan)
-    overlay_<layer>.png heatmap per layer (proyeksi Web Mercator, siap dipakai L.imageOverlay)
-    grid.json           metadata grid lookup titik (resolusi 0,05°) + rentang warna
-    grid.bin            nilai grid lookup (uint16 untuk tahunan, uint8 untuk bulanan/suhu/OPTA)
+Alur:
+    1. Import library        5. Buat overlay heatmap
+    2. Konfigurasi           6. Buat grid lookup titik
+    3. Fungsi bantu          7. Statistik per provinsi
+    4. Load & agregasi data
 """
-import sys, json, math, warnings, numpy as np, rasterio
-warnings.filterwarnings('ignore', category=RuntimeWarning)
-from rasterio.mask import mask
-from rasterio.enums import Resampling
-from shapely.geometry import shape, mapping
+
+# ============================================================
+# 1. IMPORT LIBRARY
+# ============================================================
+import json
+import math
+import sys
+import warnings
+
+import numpy as np
+import rasterio
 from PIL import Image
+from rasterio.enums import Resampling
+from rasterio.mask import mask
+from shapely.geometry import mapping, shape
 
-D = sys.argv[1].rstrip('/') + '/'
+warnings.filterwarnings('ignore', category=RuntimeWarning)   # sel laut = kosong semua
+
+
+# ============================================================
+# 2. KONFIGURASI
+# ============================================================
+INPUT_DIR = sys.argv[1].rstrip('/') + '/'
 GEOJSON = sys.argv[2] if len(sys.argv) > 2 else 'frontend/data/indonesia.geojson'
-OUT = 'frontend/data/'
+OUTPUT_DIR = 'frontend/data/'
 
-W, S, E, N = 94.0, -12.0, 142.0, 7.0          # cakupan raster Global Solar Atlas Indonesia
-LAYERS = {                                      # key: (file, satuan, aktif sebagai overlay)
+WEST, SOUTH, EAST, NORTH = 94.0, -12.0, 142.0, 7.0      # cakupan raster Indonesia
+GRID_W, GRID_H = 960, 380                               # ukuran grid lookup (0,05°)
+
+# nama layer: (file, satuan)
+LAYERS = {
     'pvout': ('PVOUT.tif', 'kWh/kWp/tahun'),
     'ghi':   ('GHI.tif',   'kWh/m²/tahun'),
     'dni':   ('DNI.tif',   'kWh/m²/tahun'),
@@ -32,126 +48,208 @@ LAYERS = {                                      # key: (file, satuan, aktif seba
     'dif':   ('DIF.tif',   'kWh/m²/tahun'),
     'temp':  ('TEMP.tif',  '°C'),
 }
-STOPS = np.array([[255,255,204],[254,217,118],[253,141,60],[227,26,28],[128,0,38]], float)
+RADIATION_LAYERS = ['pvout', 'ghi', 'dni', 'gti', 'dif']
+MONTHS = range(1, 13)
 
-def valid(a, key):
-    a = a.astype('float64')
-    if key == 'temp':
-        a[~np.isfinite(a) | (a < -40)] = np.nan
-    elif key == 'opta':
-        a[a < 0] = np.nan
+# gradasi warna heatmap: kuning muda -> merah tua
+COLORS = np.array([[255, 255, 204], [254, 217, 118], [253, 141, 60],
+                   [227, 26, 28], [128, 0, 38]], float)
+
+# perbaikan penulisan nama provinsi dari GeoJSON
+PROVINCE_NAMES = {
+    'DI. ACEH': 'Aceh',
+    'NUSATENGGARA BARAT': 'Nusa Tenggara Barat',
+    'DAERAH ISTIMEWA YOGYAKARTA': 'D.I. Yogyakarta',
+    'DKI JAKARTA': 'DKI Jakarta',
+}
+
+
+def monthly_file(month):
+    return f'monthly/PVOUT_{month:02d}.tif'
+
+
+# ============================================================
+# 3. FUNGSI BANTU
+# ============================================================
+def clean(values, layer):
+    """Ubah nilai tidak valid (nodata) menjadi NaN."""
+    values = values.astype('float64')
+    if layer == 'temp':
+        values[~np.isfinite(values) | (values < -40)] = np.nan
+    elif layer == 'opta':
+        values[values < 0] = np.nan
     else:
-        a[~np.isfinite(a) | (a < 1)] = np.nan
-    return a
+        values[~np.isfinite(values) | (values < 1)] = np.nan
+    return values
 
-def block_mean(path, key, f, rows_chunk=40):
-    """Rata-rata blok f×f dengan mengabaikan nodata, dibaca per strip agar hemat memori."""
-    with rasterio.open(path) as r:
-        H, Wd = r.height // f, r.width // f
-        out = np.full((H, Wd), np.nan)
-        step = rows_chunk
-        for y0 in range(0, H, step):
-            y1 = min(H, y0 + step)
-            a = r.read(1, window=((y0*f, y1*f), (0, Wd*f)))
-            a = valid(a, key).reshape(y1-y0, f, Wd, f)
-            with np.errstate(all='ignore'):
-                out[y0:y1] = np.nanmean(a, axis=(1, 3))
-    return out
 
-def coarsen2(a):
-    h, w = a.shape
-    b = a.reshape(h//2, 2, w//2, 2)
-    with np.errstate(all='ignore'):
-        return np.nanmean(b, axis=(1, 3))
+def block_mean(filename, layer, factor, rows_per_read=40):
+    """Perkecil raster: rata-rata tiap blok factor x factor, dibaca bertahap agar hemat memori."""
+    with rasterio.open(INPUT_DIR + filename) as raster:
+        height, width = raster.height // factor, raster.width // factor
+        result = np.full((height, width), np.nan)
+        for top in range(0, height, rows_per_read):
+            bottom = min(height, top + rows_per_read)
+            window = ((top * factor, bottom * factor), (0, width * factor))
+            block = clean(raster.read(1, window=window), layer)
+            block = block.reshape(bottom - top, factor, width, factor)
+            result[top:bottom] = np.nanmean(block, axis=(1, 3))
+    return result
 
-def colorize(a, lo, hi):
-    t = np.nan_to_num(np.clip((a - lo) / (hi - lo), 0, 1), nan=0.0) * (len(STOPS) - 1)
-    i = np.minimum(t.astype(int), len(STOPS) - 2)
-    fr = (t - i)[..., None]
-    rgb = np.nan_to_num(STOPS[i] + fr * (STOPS[i+1] - STOPS[i]))
-    al = np.where(np.isnan(a), 0, 215)[..., None]
-    return np.concatenate([rgb, al], -1).astype('uint8')
 
-def to_mercator_rows(img, lat_top, lat_bot):
-    """Resample baris dari grid lintang-linear ke grid Mercator-linear (agar pas dengan peta Leaflet)."""
-    h = img.shape[0]
-    my = lambda lat: math.log(math.tan(math.pi/4 + math.radians(lat)/2))
-    inv = lambda y: math.degrees(2*math.atan(math.exp(y)) - math.pi/2)
-    y_top, y_bot = my(lat_top), my(lat_bot)
-    lats = np.array([inv(y_top + (y_bot - y_top) * (i + .5) / h) for i in range(h)])
-    src = np.clip(((lat_top - lats) / (lat_top - lat_bot) * h).astype(int), 0, h - 1)
-    return img[src]
+def halve(grid):
+    """Gabungkan 2 x 2 sel menjadi 1 (0,025° -> 0,05°)."""
+    h, w = grid.shape
+    return np.nanmean(grid.reshape(h // 2, 2, w // 2, 2), axis=(1, 3))
 
-# ---------------------------------------------------------------- 1. Grid 0,025° (overlay) & 0,05° (lookup)
-print('Mengagregasi raster ...')
-g025 = {}
-for k, (fn, _) in LAYERS.items():
-    with rasterio.open(D + fn) as r: f = round(0.025 / r.res[0])
-    g025[k] = block_mean(D + fn, k, f); print(' ', k, g025[k].shape)
-mon025 = []
-for m in range(1, 13):
-    mon025.append(block_mean(D + f'monthly/PVOUT_{m:02d}.tif', 'pvout', 3)); print('  bulan', m)
 
-# rentang warna: persentil 2–98 dari seluruh sel darat Indonesia
-RANGE = {k: [float(np.round(np.nanpercentile(g025[k], 2), 0 if k != 'temp' else 1)),
-             float(np.round(np.nanpercentile(g025[k], 98), 0 if k != 'temp' else 1))] for k in g025}
-print('Rentang warna:', RANGE)
+def colorize(grid, low, high):
+    """Ubah nilai menjadi warna RGBA. Sel kosong dibuat transparan."""
+    position = np.nan_to_num(np.clip((grid - low) / (high - low), 0, 1)) * (len(COLORS) - 1)
+    index = np.minimum(position.astype(int), len(COLORS) - 2)
+    fraction = (position - index)[..., None]
+    rgb = COLORS[index] + fraction * (COLORS[index + 1] - COLORS[index])
+    alpha = np.where(np.isnan(grid), 0, 215)[..., None]
+    return np.concatenate([rgb, alpha], -1).astype('uint8')
 
-for k in ['pvout', 'ghi', 'dni', 'gti', 'dif']:
-    rgba = to_mercator_rows(colorize(g025[k], *RANGE[k]), N, S)
-    Image.fromarray(rgba, 'RGBA').save(f'{OUT}overlay_{k}.png', optimize=True)
 
-g05 = {k: coarsen2(v) for k, v in g025.items()}
-m05 = [coarsen2(v) for v in mon025]
-with rasterio.open(D + 'OPTA.tif') as r:
-    opta = r.read(1, out_shape=(380, 960), resampling=Resampling.nearest)
-opta = valid(opta, 'opta')
+def to_mercator(image):
+    """Susun ulang baris gambar ke proyeksi Web Mercator agar pas di peta Leaflet."""
+    def lat_to_y(lat):
+        return math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
 
-def u16(a): return np.nan_to_num(np.round(a), nan=0).clip(0, 65535).astype('<u2')
-def u8(a, s=1): return np.nan_to_num(np.round(a * s), nan=0).clip(0, 255).astype('u1')
-chunks, layout, off = [], [], 0
-def add(name, arr, scale):
-    global off
-    b = arr.tobytes(); chunks.append(b)
-    layout.append({'k': name, 'dtype': 'u16' if arr.dtype.itemsize == 2 else 'u8', 'scale': scale, 'off': off})
-    off += len(b)
-for k in ['pvout', 'ghi', 'dni', 'gti', 'dif']: add(k, u16(g05[k]), 1)
-add('temp', u8(g05['temp'], 5), 5)          # 0,2 °C
-add('opta', u8(opta, 1), 1)                  # derajat
-for i, a in enumerate(m05, 1): add(f'm{i}', u8(a, 1), 1)   # kWh/kWp per bulan
-open(OUT + 'grid.bin', 'wb').write(b''.join(chunks))
-json.dump({'bounds': [W, S, E, N], 'w': 960, 'h': 380, 'layers': layout, 'range': RANGE,
-           'units': {k: v[1] for k, v in LAYERS.items()}},
-          open(OUT + 'grid.json', 'w'), separators=(',', ':'))
+    def y_to_lat(y):
+        return math.degrees(2 * math.atan(math.exp(y)) - math.pi / 2)
 
-# ---------------------------------------------------------------- 2. Statistik zonal per provinsi
-print('Statistik provinsi ...')
-NAME_MAP = {'DI. ACEH': 'Aceh', 'NUSATENGGARA BARAT': 'Nusa Tenggara Barat',
-            'DAERAH ISTIMEWA YOGYAKARTA': 'D.I. Yogyakarta', 'DKI JAKARTA': 'DKI Jakarta'}
-src = {k: rasterio.open(D + fn) for k, (fn, _) in LAYERS.items()}
-src['opta'] = rasterio.open(D + 'OPTA.tif')
-for m in range(1, 13): src[f'm{m}'] = rasterio.open(D + f'monthly/PVOUT_{m:02d}.tif')
+    height = image.shape[0]
+    top, bottom = lat_to_y(NORTH), lat_to_y(SOUTH)
+    lats = np.array([y_to_lat(top + (bottom - top) * (i + .5) / height) for i in range(height)])
+    rows = np.clip(((NORTH - lats) / (NORTH - SOUTH) * height).astype(int), 0, height - 1)
+    return image[rows]
 
-gj = json.load(open(GEOJSON)); rows = []
-for f in gj['features']:
-    raw = f['properties']['Propinsi']
-    nm = NAME_MAP.get(raw.upper().strip(), raw.title())
-    geom = shape(f['geometry'])
-    if not geom.is_valid: geom = geom.buffer(0)
-    p = {'provinsi': nm}
-    for k, r in src.items():
-        try:
-            v = mask(r, [mapping(geom)], crop=True, all_touched=True, filled=False)[0][0].compressed()
-        except ValueError:
-            v = np.array([])
-        v = valid(v, 'temp' if k == 'temp' else ('opta' if k == 'opta' else 'x'))
-        v = v[~np.isnan(v)]
-        p[k] = round(float(v.mean()), 1) if len(v) else None
-        if k == 'pvout' and len(v):
-            p['pvout_min'], p['pvout_max'] = round(float(v.min()), 1), round(float(v.max()), 1)
-            p['pvout_std'] = round(float(v.std()), 1)
-    p['pvout_bulanan'] = [p.pop(f'm{m}') for m in range(1, 13)]
-    rows.append(p); print(' ', nm, p['pvout'], p['ghi'])
-rows.sort(key=lambda d: d['provinsi'])
-json.dump(rows, open(OUT + 'provinsi.json', 'w'), ensure_ascii=False, separators=(',', ':'))
-print('selesai:', len(rows), 'provinsi')
+
+def round_mean(values):
+    return round(float(values.mean()), 1) if len(values) else None
+
+
+# ============================================================
+# 4. LOAD & AGREGASI DATA (grid 0,025°)
+# ============================================================
+print('4. Load & agregasi raster')
+grids = {}
+for layer, (filename, _) in LAYERS.items():
+    with rasterio.open(INPUT_DIR + filename) as raster:
+        factor = round(0.025 / raster.res[0])
+    grids[layer] = block_mean(filename, layer, factor)
+    print('  ', layer, grids[layer].shape)
+
+monthly_grids = [block_mean(monthly_file(m), 'pvout', 3) for m in MONTHS]
+print('   PVOUT bulanan:', len(monthly_grids), 'bulan')
+
+
+# ============================================================
+# 5. OVERLAY HEATMAP (PNG)
+# ============================================================
+print('5. Buat overlay')
+
+# rentang warna = persentil 2 sampai 98, agar nilai ekstrem tidak mendominasi
+color_range = {}
+for layer, grid in grids.items():
+    decimals = 1 if layer == 'temp' else 0
+    color_range[layer] = [float(np.round(np.nanpercentile(grid, p), decimals)) for p in (2, 98)]
+print('   rentang warna:', color_range)
+
+for layer in RADIATION_LAYERS:
+    image = to_mercator(colorize(grids[layer], *color_range[layer]))
+    Image.fromarray(image, 'RGBA').save(f'{OUTPUT_DIR}overlay_{layer}.png', optimize=True)
+
+
+# ============================================================
+# 6. GRID LOOKUP TITIK (grid.bin + grid.json)
+# ============================================================
+print('6. Buat grid lookup')
+
+with rasterio.open(INPUT_DIR + 'OPTA.tif') as raster:     # OPTA = sudut kemiringan optimal
+    opta = raster.read(1, out_shape=(GRID_H, GRID_W), resampling=Resampling.nearest)
+opta = clean(opta, 'opta')
+
+# (nama, data, skala, tipe) - urutan ini menentukan susunan isi grid.bin
+entries = [(layer, halve(grids[layer]), 1, 'u16') for layer in RADIATION_LAYERS]
+entries.append(('temp', halve(grids['temp']), 5, 'u8'))   # skala 5 = ketelitian 0,2 °C
+entries.append(('opta', opta, 1, 'u8'))
+entries += [(f'm{m}', halve(grid), 1, 'u8') for m, grid in zip(MONTHS, monthly_grids)]
+
+binary, layout = b'', []
+for name, grid, scale, dtype in entries:
+    limit, numpy_type = (65535, '<u2') if dtype == 'u16' else (255, 'u1')
+    encoded = np.nan_to_num(np.round(grid * scale)).clip(0, limit).astype(numpy_type)
+    layout.append({'k': name, 'dtype': dtype, 'scale': scale, 'off': len(binary)})
+    binary += encoded.tobytes()
+
+with open(OUTPUT_DIR + 'grid.bin', 'wb') as file:
+    file.write(binary)
+
+metadata = {
+    'bounds': [WEST, SOUTH, EAST, NORTH], 'w': GRID_W, 'h': GRID_H,
+    'layers': layout, 'range': color_range,
+    'units': {layer: unit for layer, (_, unit) in LAYERS.items()},
+}
+with open(OUTPUT_DIR + 'grid.json', 'w') as file:
+    json.dump(metadata, file, separators=(',', ':'))
+
+
+# ============================================================
+# 7. STATISTIK PER PROVINSI (provinsi.json)
+# ============================================================
+print('7. Statistik provinsi')
+
+files = {layer: filename for layer, (filename, _) in LAYERS.items()}
+files['opta'] = 'OPTA.tif'
+files.update({f'm{m}': monthly_file(m) for m in MONTHS})
+rasters = {name: rasterio.open(INPUT_DIR + filename) for name, filename in files.items()}
+
+
+def values_inside(name, polygon):
+    """Ambil semua nilai valid sebuah raster di dalam batas provinsi."""
+    try:
+        clipped, _ = mask(rasters[name], [mapping(polygon)], crop=True,
+                          all_touched=True, filled=False)
+        values = clipped[0].compressed()
+    except ValueError:                      # provinsi di luar cakupan raster
+        values = np.array([])
+    values = clean(values, name)
+    return values[~np.isnan(values)]
+
+
+with open(GEOJSON) as file:
+    features = json.load(file)['features']
+
+provinces = []
+for feature in features:
+    raw_name = feature['properties']['Propinsi']
+    polygon = shape(feature['geometry'])
+    if not polygon.is_valid:
+        polygon = polygon.buffer(0)         # perbaiki geometri yang rusak
+
+    row = {'provinsi': PROVINCE_NAMES.get(raw_name.upper().strip(), raw_name.title())}
+
+    # rata-rata tahunan (khusus PVOUT ditambah min, max, standar deviasi)
+    for name in [*LAYERS, 'opta']:
+        values = values_inside(name, polygon)
+        row[name] = round_mean(values)
+        if name == 'pvout' and len(values):
+            row['pvout_min'] = round(float(values.min()), 1)
+            row['pvout_max'] = round(float(values.max()), 1)
+            row['pvout_std'] = round(float(values.std()), 1)
+
+    # rata-rata PVOUT tiap bulan
+    row['pvout_bulanan'] = [round_mean(values_inside(f'm{m}', polygon)) for m in MONTHS]
+
+    provinces.append(row)
+    print('  ', row['provinsi'], row['pvout'], row['ghi'])
+
+provinces.sort(key=lambda row: row['provinsi'])
+with open(OUTPUT_DIR + 'provinsi.json', 'w') as file:
+    json.dump(provinces, file, ensure_ascii=False, separators=(',', ':'))
+
+print('Selesai:', len(provinces), 'provinsi')
