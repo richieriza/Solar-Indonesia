@@ -1,216 +1,73 @@
 /**
  * chartEngine.js — Chart.js Rendering
  * =====================================
- * Murni render charts. Tidak ada logika DOM lain.
- * Semua fungsi menerima data eksplisit sebagai parameter.
+ * Murni render charts; semua fungsi menerima data eksplisit.
  */
 
-// ===================================================================
-// Chart Registry (untuk destroy sebelum re-render)
-// ===================================================================
+import { LAYER_CONFIG, MONTHS, colorFn } from './config.js';
+
 const _charts = {};
+const _destroy = id => { if (_charts[id]) { _charts[id].destroy(); delete _charts[id]; } };
+const _ctx = id => document.getElementById(id)?.getContext('2d') ?? null;
 
-function _destroyChart(id) {
-  if (_charts[id]) {
-    _charts[id].destroy();
-    delete _charts[id];
-  }
-}
-
-function _getCtx(canvasId) {
-  const canvas = document.getElementById(canvasId);
-  return canvas ? canvas.getContext('2d') : null;
-}
-
-// ===================================================================
-// Shared Chart Theme
-// ===================================================================
-const FONT = "'DM Sans', sans-serif";
-const MONO = "'Space Mono', monospace";
-const GRID_COLOR = 'rgba(0,0,0,0.06)';
-
+const FONT = "Roboto, sans-serif", MONO = "Roboto, sans-serif", GRID = 'rgba(0,0,0,0.06)';
 Chart.defaults.font.family = FONT;
 Chart.defaults.color = '#64748B';
 
-// ===================================================================
-// 1. Scatter: Aktual vs Prediksi (dengan garis y=x ideal)
-// ===================================================================
-export function renderActualVsPred(canvasId, data, highlightProv = null) {
-  _destroyChart(canvasId);
-  const ctx = _getCtx(canvasId);
-  if (!ctx) return;
+const short = n => n.replace(/^(Kalimantan|Sulawesi|Sumatera|Nusa Tenggara)\s/, m => m.slice(0, 3) + '. ');
 
-  const sorted = [...data]; // No sorting, maintain raw array order
-  
-  const labels = sorted.map(d => d.provinsi.replace(/^(Kalimantan|Sulawesi|Sumatera|Nusa Tenggara)\s/, m => m.slice(0, 3) + '. '));
-  const dataAktual = sorted.map(d => d.produktivitas_aktual);
-  const dataPrediksi = sorted.map(d => d.prediksi_mean);
-  
-  const bgAktual = sorted.map(d => d.provinsi === highlightProv ? 'rgba(245, 158, 11, 0.8)' : 'rgba(99, 102, 241, 0.6)');
-  const borderAktual = sorted.map(d => d.provinsi === highlightProv ? '#D97706' : '#4F46E5');
-  
-  const bgPrediksi = sorted.map(d => d.provinsi === highlightProv ? 'rgba(234, 179, 8, 0.8)' : 'rgba(34, 197, 94, 0.6)');
-  const borderPrediksi = sorted.map(d => d.provinsi === highlightProv ? '#CA8A04' : '#16A34A');
+// ===================================================================
+// 1. Peringkat provinsi (bar) untuk layer aktif
+// ===================================================================
+export function renderRanking(canvasId, data, layer, highlight = null) {
+  _destroy(canvasId);
+  const ctx = _ctx(canvasId); if (!ctx) return;
+  const cfg = LAYER_CONFIG[layer];
+  const sorted = [...data].filter(d => d[layer] != null).sort((a, b) => b[layer] - a[layer]);
+  const col = d => d.provinsi === highlight ? '#0F172A' : colorFn((d[layer] - cfg.min) / (cfg.max - cfg.min));
 
   _charts[canvasId] = new Chart(ctx, {
     type: 'bar',
     data: {
-      labels,
-      datasets: [
-        {
-          label: 'Aktual',
-          data: dataAktual,
-          backgroundColor: bgAktual,
-          borderColor: borderAktual,
-          borderWidth: 1,
-          borderRadius: 2,
-        },
-        {
-          label: 'Prediksi',
-          data: dataPrediksi,
-          backgroundColor: bgPrediksi,
-          borderColor: borderPrediksi,
-          borderWidth: 1,
-          borderRadius: 2,
-        }
-      ]
+      labels: sorted.map(d => short(d.provinsi)),
+      datasets: [{ data: sorted.map(d => d[layer]), backgroundColor: sorted.map(col), borderColor: 'rgba(0,0,0,.25)', borderWidth: 0.5, borderRadius: 2 }],
     },
     options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: {
-        legend: { position: 'top', labels: { boxWidth: 10, font: { size: 10 } } },
-        tooltip: {
-          callbacks: {
-            label: ctx => `${ctx.dataset.label}: ${ctx.raw.toFixed(4)} Ton/Ha`,
-          }
-        }
-      },
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `${cfg.short}: ${Math.round(c.raw).toLocaleString('id-ID')} ${cfg.unit}` } } },
       scales: {
-        x: {
-          ticks: { font: { size: 7 }, maxRotation: 90 },
-          grid: { display: false }
-        },
-        y: {
-          title: { display: true, text: 'Produktivitas (Ton/Ha)', font: { size: 9 } },
-          grid: { color: GRID_COLOR },
-          ticks: { font: { family: MONO, size: 8 } }
-        }
+        x: { ticks: { font: { size: 7 }, maxRotation: 90 }, grid: { display: false } },
+        y: { min: Math.floor(cfg.min * 0.9 / 50) * 50, title: { display: true, text: cfg.unit, font: { size: 9 } }, grid: { color: GRID }, ticks: { font: { family: MONO, size: 8 } } },
       },
       animation: { duration: 400 },
-    }
-  });
-}
-
-// ===================================================================
-// 2. Bar Chart: Residual Nasional
-// ===================================================================
-export function renderResidual(canvasId, data) {
-  _destroyChart(canvasId);
-  const ctx = _getCtx(canvasId);
-  if (!ctx) return;
-
-  const sorted = [...data].sort((a, b) => a.produktivitas_aktual - b.produktivitas_aktual - (b.prediksi_mean - a.prediksi_mean));
-  const labels    = sorted.map(d => d.provinsi.replace(/^(Kalimantan|Sulawesi|Sumatera|Nusa Tenggara)\s/, m => m.slice(0, 3) + '. '));
-  const residuals = sorted.map(d => +(d.produktivitas_aktual - d.prediksi_mean).toFixed(5));
-
-  _charts[canvasId] = new Chart(ctx, {
-    type: 'bar',
-    data: {
-      labels,
-      datasets: [{
-        label: 'Residual (Y − ŷ)',
-        data: residuals,
-        backgroundColor: residuals.map(v => v >= 0 ? 'rgba(34,197,94,0.6)' : 'rgba(239,68,68,0.6)'),
-        borderColor:     residuals.map(v => v >= 0 ? '#16A34A'               : '#DC2626'),
-        borderWidth: 1,
-        borderRadius: 3,
-      }],
-    },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: {
-        legend: { display: false },
-        annotation: {
-          annotations: {
-            zeroline: {
-              type: 'line',
-              yMin: 0, yMax: 0,
-              borderColor: 'rgba(0,0,0,0.3)',
-              borderWidth: 1,
-            },
-          },
-        },
-      },
-      scales: {
-        x: {
-          ticks: { font: { size: 7 }, maxRotation: 90 },
-          grid: { display: false },
-        },
-        y: {
-          title: { display: true, text: 'Residual', font: { size: 9 } },
-          grid: { color: GRID_COLOR },
-          ticks: { font: { family: MONO, size: 8 } },
-        },
-      },
-      animation: { duration: 500 },
     },
   });
 }
 
 // ===================================================================
-// 3. Mini Chart: Residual Provinsi Terpilih vs Rata-rata Nasional
+// 2. Profil bulanan: satu atau lebih seri (provinsi / nasional / titik)
 // ===================================================================
-export function renderProvinceDetail(canvasId, prov, allData) {
-  _destroyChart(canvasId);
-  const ctx = _getCtx(canvasId);
-  if (!ctx) return;
-
-  const residuals    = allData.map(d => Math.abs(d.produktivitas_aktual - d.prediksi_mean));
-  const meanResidual = residuals.reduce((s, v) => s + v, 0) / residuals.length;
-  const provResidual = Math.abs(prov.produktivitas_aktual - prov.prediksi_mean);
-
-  const barData = [
-    { label: 'Residual Provinsi', value: provResidual,  color: 'rgba(239,68,68,0.7)',    border: '#DC2626' },
-    { label: 'Rata-rata Nasional', value: meanResidual, color: 'rgba(99,102,241,0.5)',   border: '#6366F1' },
-  ];
-
+export function renderMonthly(canvasId, series) {
+  _destroy(canvasId);
+  const ctx = _ctx(canvasId); if (!ctx) return;
   _charts[canvasId] = new Chart(ctx, {
-    type: 'bar',
+    type: 'line',
     data: {
-      labels: barData.map(b => b.label),
-      datasets: [{
-        data:            barData.map(b => b.value),
-        backgroundColor: barData.map(b => b.color),
-        borderColor:     barData.map(b => b.border),
-        borderWidth: 1.5,
-        borderRadius: 6,
-      }],
+      labels: MONTHS,
+      datasets: series.map(s => ({
+        label: s.label, data: s.data, borderColor: s.color, backgroundColor: s.color + '22',
+        borderWidth: s.dashed ? 1.5 : 2.2, borderDash: s.dashed ? [5, 4] : [], pointRadius: 2.5, tension: 0.3, fill: false,
+      })),
     },
     options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      indexAxis: 'y',
+      responsive: true, maintainAspectRatio: false,
       plugins: {
-        legend: { display: false },
-        tooltip: {
-          callbacks: {
-            label: ctx => ` |Residual| = ${ctx.raw.toFixed(4)} Ton/Ha`,
-          },
-        },
+        legend: { position: 'top', labels: { boxWidth: 10, font: { size: 9 } } },
+        tooltip: { callbacks: { label: c => `${c.dataset.label}: ${c.raw != null ? Math.round(c.raw) : '—'} kWh/kWp` } },
       },
       scales: {
-        x: {
-          title: { display: true, text: '|Y − ŷ| (Ton/Ha)', font: { size: 9 } },
-          grid: { color: GRID_COLOR },
-          ticks: { font: { family: MONO, size: 8 } },
-          beginAtZero: true,
-        },
-        y: {
-          ticks: { font: { size: 10, weight: '600' } },
-          grid: { display: false },
-        },
+        x: { grid: { display: false }, ticks: { font: { size: 9 } } },
+        y: { grid: { color: GRID }, ticks: { font: { family: MONO, size: 8 } } },
       },
       animation: { duration: 300 },
     },
@@ -218,76 +75,54 @@ export function renderProvinceDetail(canvasId, prov, allData) {
 }
 
 // ===================================================================
-// 4. MC Histogram — Distribusi Posterior Prediksi
+// 3. Kalkulator: produksi bulanan (bar)
 // ===================================================================
-export function renderMCHistogram(canvasId, predictions, mean, std) {
-  _destroyChart(canvasId);
-  const ctx = _getCtx(canvasId);
-  if (!ctx) return;
-
-  const N_BINS = 25;
-  const mn  = Math.min(...predictions);
-  const mx  = Math.max(...predictions);
-  const bw  = (mx - mn) / N_BINS;
-  const counts = new Array(N_BINS).fill(0);
-  predictions.forEach(p => {
-    const i = Math.min(N_BINS - 1, Math.floor((p - mn) / bw));
-    counts[i]++;
-  });
-  const mids = counts.map((_, i) => mn + (i + 0.5) * bw);
-
+export function renderCalcMonthly(canvasId, monthlyKwh) {
+  _destroy(canvasId);
+  const ctx = _ctx(canvasId); if (!ctx) return;
+  const mx = Math.max(...monthlyKwh, 1);
   _charts[canvasId] = new Chart(ctx, {
     type: 'bar',
-    data: {
-      labels: mids.map(m => m.toFixed(3)),
-      datasets: [{
-        label: 'Frekuensi MC',
-        data: counts,
-        backgroundColor: mids.map(m =>
-          Math.abs(m - mean) <= std
-            ? 'rgba(34,197,94,0.75)'
-            : 'rgba(34,197,94,0.2)'
-        ),
-        borderColor: mids.map(m =>
-          Math.abs(m - mean) <= std ? '#16A34A' : 'rgba(34,197,94,0.3)'
-        ),
-        borderWidth: 1,
-        borderRadius: 2,
-      }],
-    },
+    data: { labels: MONTHS, datasets: [{ label: 'Produksi', data: monthlyKwh, backgroundColor: monthlyKwh.map(v => colorFn(0.25 + 0.6 * v / mx)), borderColor: 'rgba(0,0,0,.2)', borderWidth: 1, borderRadius: 4 }] },
     options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: {
-        legend: { display: false },
-        tooltip: {
-          callbacks: {
-            title: items => `${items[0].label} Ton/Ha`,
-            label: ctx => `Frekuensi: ${ctx.raw}`,
-          },
-        },
-      },
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => `${Math.round(c.raw).toLocaleString('id-ID')} kWh` } } },
       scales: {
-        x: {
-          ticks: { font: { family: MONO, size: 7 }, maxTicksLimit: 8 },
-          title: { display: true, text: 'Prediksi (Ton/Ha)', font: { size: 9 } },
-          grid: { display: false },
-        },
-        y: {
-          title: { display: true, text: 'Frekuensi', font: { size: 9 } },
-          grid: { color: GRID_COLOR },
-          ticks: { font: { size: 9 } },
-          beginAtZero: true,
-        },
+        x: { grid: { display: false } },
+        y: { beginAtZero: true, title: { display: true, text: 'kWh / bulan', font: { size: 9 } }, grid: { color: GRID }, ticks: { font: { family: MONO, size: 8 } } },
       },
-      animation: { duration: 400 },
+      animation: { duration: 350 },
     },
   });
 }
 
 // ===================================================================
-// Destroy semua chart (cleanup)
+// 4. Kalkulator: akumulasi penghematan vs biaya (garis, 0–25 tahun)
 // ===================================================================
-export function destroyAll() {
-  Object.keys(_charts).forEach(_destroyChart);
+export function renderPayback(canvasId, annualSaving, cost, years = 25) {
+  _destroy(canvasId);
+  const ctx = _ctx(canvasId); if (!ctx) return;
+  const labels = Array.from({ length: years + 1 }, (_, i) => i);
+  const cum = labels.map(y => annualSaving * y / 1e6);   // juta Rp
+  _charts[canvasId] = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        { label: 'Akumulasi penghematan', data: cum, borderColor: '#EA580C', backgroundColor: 'rgba(234,88,12,.12)', fill: true, pointRadius: 0, borderWidth: 2.2, tension: 0 },
+        { label: 'Biaya instalasi', data: labels.map(() => cost / 1e6), borderColor: '#475569', borderDash: [6, 4], pointRadius: 0, borderWidth: 1.6 },
+      ],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { position: 'top', labels: { boxWidth: 10, font: { size: 10 } } }, tooltip: { callbacks: { label: c => `${c.dataset.label}: Rp ${c.raw.toLocaleString('id-ID', { maximumFractionDigits: 1 })} jt` } } },
+      scales: {
+        x: { title: { display: true, text: 'Tahun', font: { size: 9 } }, grid: { display: false }, ticks: { font: { size: 9 } } },
+        y: { beginAtZero: true, title: { display: true, text: 'Juta Rp', font: { size: 9 } }, grid: { color: GRID }, ticks: { font: { family: MONO, size: 8 } } },
+      },
+      animation: { duration: 350 },
+    },
+  });
 }
+
+export function destroyAll() { Object.keys(_charts).forEach(_destroy); }

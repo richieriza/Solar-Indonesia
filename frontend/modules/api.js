@@ -1,155 +1,77 @@
 /**
- * api.js — Data Fetching Layer
- * =============================
- * Semua komunikasi dengan backend FastAPI ada di sini.
- * Tidak ada logika UI — hanya fetch + error handling.
- * Notifikasi loading state ke StateManager.
+ * api.js — Data Loading Layer
+ * ============================
+ * Tidak ada backend: semua data adalah berkas statis di ./data/.
+ * Modul ini memuat provinsi.json, GeoJSON, dan grid.bin (lookup titik),
+ * serta menyediakan lookupPoint(lat, lon).
  */
 
-import { API_BASE_URL, GEOJSON_URL } from './config.js';
-import { normalizeProvinceName } from './config.js';
-import StateManager from './stateManager.js';
+import { GEOJSON_URL, PROV_URL, GRID_META, GRID_BIN, normalizeProvinceName } from './config.js';
 
-// ===================================================================
-// Health Check
-// ===================================================================
-/**
- * Cek apakah backend siap.
- * @returns {{ ok: boolean, message: string, model_config?: object }}
- */
-export async function healthCheck() {
-  try {
-    const res = await fetch(`${API_BASE_URL}/api/health`);
-    if (!res.ok) return { ok: false, message: `HTTP ${res.status}` };
-    return res.json();
-  } catch (err) {
-    return { ok: false, message: err.message };
-  }
-}
+let _grid = null;   // { meta, arrays: {key: TypedArray} }
 
-// ===================================================================
-// Fetch All Results (34 provinsi)
-// ===================================================================
-/**
- * Ambil semua hasil prediksi termasuk uncertainty nyata.
- * @returns {Array<Object>} array data semua provinsi
- * @throws {Error} jika request gagal
- */
-export async function fetchAllResults() {
-  const res = await fetch(`${API_BASE_URL}/api/results`);
-  if (!res.ok) {
-    const text = await res.text().catch(() => 'Unknown error');
-    throw new Error(`[API] /results gagal (HTTP ${res.status}): ${text}`);
-  }
+async function _json(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Gagal memuat ${url} (HTTP ${res.status})`);
   return res.json();
 }
 
-// ===================================================================
-// Fetch Prediction (MC Dropout — JSON Body)
-// ===================================================================
-/**
- * Kirim permintaan prediksi what-if ke backend.
- * Menggunakan JSON body (bukan query string).
- *
- * @param {{
- *   province_index: number,
- *   jumlah_curah_hujan: number,
- *   suhu_minimum: number,
- *   kelembaban_avg: number,
- *   nilai_tukar_petani: number,
- *   penyinaran: number,
- *   mc_samples: number,
- * }} payload
- * @returns {Object} hasil distribusi posterior dari backend
- */
-export async function fetchPrediction(payload) {
-  StateManager.set('isLoading', true);
-  try {
-    const res = await fetch(`${API_BASE_URL}/api/predict`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+export async function loadProvinces() { return _json(PROV_URL); }
+export async function loadGeoJSON()   { return _json(GEOJSON_URL); }
 
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({ detail: 'Unknown error' }));
-      throw new Error(errData.detail || `HTTP ${res.status}`);
-    }
-
-    return await res.json();
-  } finally {
-    StateManager.set('isLoading', false);
-  }
+/** Muat grid lookup (metadata + biner) dan dekode ke typed array. */
+export async function loadGrid() {
+  const [meta, buf] = await Promise.all([
+    _json(GRID_META),
+    fetch(GRID_BIN).then(r => { if (!r.ok) throw new Error(`Gagal memuat grid.bin (HTTP ${r.status})`); return r.arrayBuffer(); }),
+  ]);
+  const n = meta.w * meta.h, arrays = {};
+  meta.layers.forEach(l => {
+    arrays[l.k] = l.dtype === 'u16'
+      ? new Uint16Array(buf.slice(l.off, l.off + n * 2))
+      : new Uint8Array(buf.slice(l.off, l.off + n));
+  });
+  _grid = { meta, arrays };
+  return meta;
 }
 
-// ===================================================================
-// Load GeoJSON
-// ===================================================================
 /**
- * Muat GeoJSON lokal.
- * @returns {Object} GeoJSON FeatureCollection
+ * Baca nilai grid di koordinat tertentu.
+ * @returns {null | {lat,lon,pvout,ghi,dni,gti,dif,temp,opta,monthly:number[12]}}
  */
-export async function loadGeoJSON() {
-  const res = await fetch(GEOJSON_URL);
-  if (!res.ok) throw new Error(`[API] GeoJSON gagal dimuat: HTTP ${res.status}`);
-  return res.json();
+export function lookupPoint(lat, lon) {
+  if (!_grid) return null;
+  const { meta, arrays } = _grid;
+  const [W, S, E, N] = meta.bounds;
+  const x = Math.floor((lon - W) / (E - W) * meta.w);
+  const y = Math.floor((N - lat) / (N - S) * meta.h);
+  if (x < 0 || y < 0 || x >= meta.w || y >= meta.h) return null;
+  const i = y * meta.w + x;
+  if (!arrays.pvout[i]) return null;               // 0 = laut / tanpa data
+  const sc = Object.fromEntries(meta.layers.map(l => [l.k, l.scale]));
+  const v = k => arrays[k][i] ? arrays[k][i] / sc[k] : null;
+  return {
+    lat, lon,
+    pvout: v('pvout'), ghi: v('ghi'), dni: v('dni'), gti: v('gti'), dif: v('dif'),
+    temp: v('temp'), opta: arrays.opta[i] || null,
+    monthly: Array.from({ length: 12 }, (_, m) => arrays[`m${m + 1}`][i]),
+  };
 }
 
-// ===================================================================
-// Join Data ke GeoJSON
-// ===================================================================
 /**
- * Gabungkan data provinsi dari API ke features GeoJSON berdasarkan
- * nama provinsi yang sudah dinormalisasi.
- *
- * GeoJSON Indonesia biasanya menyimpan nama di salah satu dari:
- *   properties.NAME_1, properties.PROVINSI, properties.nama, properties.Name
- *
- * @param {Object} geojson - GeoJSON asli
- * @param {Array}  data    - array dari /api/results
- * @returns {Object} GeoJSON dengan properties diperkaya
+ * Gabungkan data provinsi ke features GeoJSON berdasarkan nama ternormalisasi.
  */
 export function joinDataToGeoJSON(geojson, data) {
-  // Buat lookup map: normalized_name → data
-  const lookup = new Map();
-  data.forEach(item => {
-    lookup.set(normalizeProvinceName(item.provinsi), item);
-  });
-
+  const lookup = new Map(data.map(d => [d.provinsi, d]));
   let matched = 0;
   const features = geojson.features.map(feature => {
     const props = feature.properties || {};
-
-    // Coba berbagai field nama dari GeoJSON (urutan prioritas)
-    const rawName = (
-      props.Propinsi ||
-      props.NAME_1 ||
-      props.PROVINSI ||
-      props.nama ||
-      props.Name ||
-      props.name ||
-      ''
-    );
-    const normalizedKey = normalizeProvinceName(rawName);
-    const match = lookup.get(normalizedKey);
-
+    const key = normalizeProvinceName(props.Propinsi || props.NAME_1 || props.PROVINSI || props.name || '');
+    const match = lookup.get(key);
     if (match) matched++;
-
-    return {
-      ...feature,
-      properties: {
-        ...props,
-        ...(match || {}),
-        __province_key: normalizedKey,
-        __has_data: !!match,
-      },
-    };
+    return { ...feature, properties: { ...props, ...(match || {}), __province_key: key, __has_data: !!match } };
   });
-
   console.info(`[API] GeoJSON join: ${matched}/${features.length} features matched`);
-  if (matched < data.length) {
-    console.warn('[API] Beberapa provinsi tidak ter-match. Cek normalizeProvinceName di config.js.');
-  }
-
+  if (matched < data.length) console.warn('[API] Ada provinsi yang tidak ter-match. Cek normalizeProvinceName di config.js.');
   return { ...geojson, features };
 }

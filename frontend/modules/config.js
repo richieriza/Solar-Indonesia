@@ -4,157 +4,82 @@
  */
 
 // ===================================================================
-// API & Data URLs
+// Data URLs (semua statis, dibuat oleh backend/prepare_data.py)
 // ===================================================================
-// export const API_BASE_URL = 'http://127.0.0.1:8000';
-export const API_BASE_URL = 'https://clementnth-webgis-kopi-backend.hf.space';
-
-export const GEOJSON_URL = './data/indonesia.geojson';
+export const DATA_BASE   = './data/';
+export const GEOJSON_URL = DATA_BASE + 'indonesia.geojson';
+export const PROV_URL    = DATA_BASE + 'provinsi.json';
+export const GRID_META   = DATA_BASE + 'grid.json';
+export const GRID_BIN    = DATA_BASE + 'grid.bin';
 
 // ===================================================================
 // Map Configuration
 // ===================================================================
-export const MAP_CENTER = [-2.5, 118.0];
-export const MAP_ZOOM = 5;
+export const MAP_CENTER   = [-2.5, 118.0];
+export const MAP_ZOOM     = 5;
 export const MAP_MIN_ZOOM = 4;
-export const MAP_MAX_ZOOM = 10;
+export const MAP_MAX_ZOOM = 12;
+export const MAP_BOUNDS   = [[-12, 94], [7, 142]];   // = cakupan raster GSA
+
+export const MONTHS = ['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
 
 // ===================================================================
-// Layer Configuration — hanya Prediksi Mean
+// Layer Configuration — min/max diisi dari grid.json (persentil 2–98)
 // ===================================================================
 export const LAYER_CONFIG = {
-  prediksi_mean: {
-    title: 'Prediksi Produktivitas (Ton/Ha)',
-    unit: 'Ton/Ha',
-    min: 0.0,
-    max: 1.1,
-    colorFn: (t) => {
-      const stops = [
-        [255, 255, 229],
-        [217, 240, 163],
-        [120, 198, 121],
-        [49, 163, 84],
-        [0, 104, 55],
-      ];
-      const idx = t * (stops.length - 1);
-      const lo = Math.floor(idx);
-      const hi = Math.min(stops.length - 1, lo + 1);
-      const frac = idx - lo;
-      const r = Math.round(stops[lo][0] + frac * (stops[hi][0] - stops[lo][0]));
-      const g = Math.round(stops[lo][1] + frac * (stops[hi][1] - stops[lo][1]));
-      const b = Math.round(stops[lo][2] + frac * (stops[hi][2] - stops[lo][2]));
-      return `rgb(${r},${g},${b})`;
-    },
-    legendLabels: ['Rendah', '', 'Sedang', '', 'Tinggi'],
-  },
+  pvout: { title: 'Potensi PV (PVOUT)',           short: 'PVOUT', unit: 'kWh/kWp/tahun', min: 0, max: 1, dec: 0 },
+  ghi:   { title: 'Radiasi Global Horizontal (GHI)', short: 'GHI',   unit: 'kWh/m²/tahun', min: 0, max: 1, dec: 0 },
+  dni:   { title: 'Radiasi Langsung Normal (DNI)',   short: 'DNI',   unit: 'kWh/m²/tahun', min: 0, max: 1, dec: 0 },
+  gti:   { title: 'Radiasi Bidang Miring (GTI)',     short: 'GTI',   unit: 'kWh/m²/tahun', min: 0, max: 1, dec: 0 },
+  dif:   { title: 'Radiasi Difus (DIF)',             short: 'DIF',   unit: 'kWh/m²/tahun', min: 0, max: 1, dec: 0 },
 };
 
+export function setRanges(range) {
+  Object.keys(LAYER_CONFIG).forEach(k => {
+    if (range[k]) [LAYER_CONFIG[k].min, LAYER_CONFIG[k].max] = range[k];
+  });
+}
+
+// Gradien sama dengan overlay PNG (prepare_data.py › STOPS)
+const STOPS = [[255,255,204],[254,217,118],[253,141,60],[227,26,28],[128,0,38]];
+export function colorFn(t) {
+  const idx = Math.max(0, Math.min(1, t)) * (STOPS.length - 1);
+  const lo = Math.min(STOPS.length - 2, Math.floor(idx)), fr = idx - lo;
+  const c = STOPS[lo].map((v, i) => Math.round(v + fr * (STOPS[lo + 1][i] - v)));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+export const legendLabels = ['Rendah', '', 'Sedang', '', 'Tinggi'];
+
 // ===================================================================
-// Kategori Produktivitas
+// Kategori relatif antar provinsi (berdasarkan kuartil layer aktif)
 // ===================================================================
 export const CATEGORY_STYLE = {
-  high: {
-    label: 'Tinggi',
-    emoji: '🟢',
-    bg: '#DCFCE7',
-    color: '#14532D',
-    border: '#4ADE80',
-    dot: '#22C55E',
-  },
-  medium: {
-    label: 'Sedang',
-    emoji: '🟡',
-    bg: '#FEF9C3',
-    color: '#713F12',
-    border: '#EAB308',
-    dot: '#F59E0B',
-  },
-  low: {
-    label: 'Rendah',
-    emoji: '🔴',
-    bg: '#FEE2E2',
-    color: '#7F1D1D',
-    border: '#F87171',
-    dot: '#EF4444',
-  },
+  high:   { label: 'Tinggi', bg: '#FFEDD5', color: '#9A3412', border: '#FB923C', dot: '#EA580C' },
+  medium: { label: 'Sedang', bg: '#FEF9C3', color: '#713F12', border: '#EAB308', dot: '#F59E0B' },
+  low:    { label: 'Rendah', bg: '#E0F2FE', color: '#075985', border: '#38BDF8', dot: '#0EA5E9' },
 };
-
-export function getCategory(value) {
-  if (value >= 0.75) return 'high';
-  if (value >= 0.55) return 'medium';
+export function getCategory(value, q) {
+  if (value >= q.q3) return 'high';
+  if (value >= q.q1) return 'medium';
   return 'low';
 }
 
 // ===================================================================
-// Province Name Normalization
+// Normalisasi nama provinsi (GeoJSON `Propinsi` → nama di provinsi.json)
 // ===================================================================
-
-/**
- * Peta EKSPLISIT dari nilai field `Propinsi` GeoJSON (uppercase) ke
- * nama provinsi dari API backend (Title Case).
- *
- * Diperlukan karena GeoJSON pakai konvensi berbeda:
- *   - "DI. ACEH"          → "Aceh"
- *   - "NUSATENGGARA BARAT"→ "Nusa Tenggara Barat"  (tanpa spasi)
- *   - "DAERAH ISTIMEWA YOGYAKARTA" → "D.I. Yogyakarta"
- */
-const GEOJSON_TO_API = {
-  // GeoJSON value (uppercase)    → API value
+const GEOJSON_TO_NAME = {
   'DI. ACEH': 'Aceh',
-  'SUMATERA UTARA': 'Sumatera Utara',
-  'SUMATERA BARAT': 'Sumatera Barat',
-  'RIAU': 'Riau',
-  'KEPULAUAN RIAU': 'Kepulauan Riau',
-  'JAMBI': 'Jambi',
-  'SUMATERA SELATAN': 'Sumatera Selatan',
-  'BANGKA BELITUNG': 'Bangka Belitung',
-  'BENGKULU': 'Bengkulu',
-  'LAMPUNG': 'Lampung',
-  'DKI JAKARTA': 'DKI Jakarta',
-  'JAWA BARAT': 'Jawa Barat',
-  'BANTEN': 'Banten',
-  'JAWA TENGAH': 'Jawa Tengah',
-  'DAERAH ISTIMEWA YOGYAKARTA': 'D.I. Yogyakarta',
-  'JAWA TIMUR': 'Jawa Timur',
-  'BALI': 'Bali',
   'NUSATENGGARA BARAT': 'Nusa Tenggara Barat',
-  'NUSA TENGGARA TIMUR': 'Nusa Tenggara Timur',
-  'KALIMANTAN BARAT': 'Kalimantan Barat',
-  'KALIMANTAN TENGAH': 'Kalimantan Tengah',
-  'KALIMANTAN SELATAN': 'Kalimantan Selatan',
-  'KALIMANTAN TIMUR': 'Kalimantan Timur',
-  'KALIMANTAN UTARA': 'Kalimantan Utara',
-  'SULAWESI UTARA': 'Sulawesi Utara',
-  'GORONTALO': 'Gorontalo',
-  'SULAWESI TENGAH': 'Sulawesi Tengah',
-  'SULAWESI BARAT': 'Sulawesi Barat',
-  'SULAWESI SELATAN': 'Sulawesi Selatan',
-  'SULAWESI TENGGARA': 'Sulawesi Tenggara',
-  'MALUKU': 'Maluku',
-  'MALUKU UTARA': 'Maluku Utara',
-  'PAPUA BARAT': 'Papua Barat',
-  'PAPUA': 'Papua',
+  'DAERAH ISTIMEWA YOGYAKARTA': 'D.I. Yogyakarta',
+  'DKI JAKARTA': 'DKI Jakarta',
 };
-
-/**
- * Normalisasi nama provinsi dari GeoJSON ke nama API.
- * Input bisa berupa raw value dari GeoJSON `Propinsi` field (uppercase).
- *
- * @param {string} name - nama provinsi (dari GeoJSON atau API)
- * @returns {string}    - nama ternormalisasi (sesuai API)
- */
 export function normalizeProvinceName(name) {
   if (!name) return '';
-  const upper = String(name).trim().toUpperCase();
-  // Cek peta eksplisit dulu (untuk GeoJSON values)
-  if (GEOJSON_TO_API[upper]) return GEOJSON_TO_API[upper];
-  // Fallback: kembalikan as-is (untuk API values yang sudah Title Case)
-  return String(name).trim();
+  const up = String(name).trim().toUpperCase();
+  if (GEOJSON_TO_NAME[up]) return GEOJSON_TO_NAME[up];
+  return up.toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
 }
 
-/**
- * Urutan baku 34 Provinsi Indonesia (BPS resmi, Aceh sampai Papua).
- */
 export const PROVINCE_ORDER = [
   'Aceh', 'Sumatera Utara', 'Sumatera Barat', 'Riau', 'Kepulauan Riau',
   'Jambi', 'Sumatera Selatan', 'Bangka Belitung', 'Bengkulu', 'Lampung',
@@ -167,16 +92,7 @@ export const PROVINCE_ORDER = [
   'Maluku', 'Maluku Utara', 'Papua Barat', 'Papua',
 ];
 
-
-
-
-/**
- * Batas geografis ketat Indonesia.
- * Mencegah user scroll jauh di luar wilayah.
- */
-export const MAP_BOUNDS = {
-  southWest: L => L.latLng(-11, 94),
-  northEast: L => L.latLng(6.5, 142),
-};
-
-
+// ===================================================================
+// Default asumsi kalkulator (BUKAN data resmi — ganti dengan sumber resmi)
+// ===================================================================
+export const CALC_DEFAULTS = { tarif: 1444.7, biaya: 15000000, selfUse: 100, panels: 6, wp: 550 };

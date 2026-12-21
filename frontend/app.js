@@ -2,27 +2,24 @@
  * app.js — Slim Orchestrator
  * ===========================
  * Hanya bertugas:
- *   1. Bootstrap: health check → fetch data → init map
+ *   1. Bootstrap: muat data statis → init peta
  *   2. Wire up StateManager listeners
  *   3. Delegasi semua logic ke modul spesialisnya
- *
- * TIDAK ada logika bisnis atau DOM manipulation langsung di sini.
  */
 
 import StateManager from './modules/stateManager.js';
-
-// Modules
-import { healthCheck, fetchAllResults, loadGeoJSON, joinDataToGeoJSON, fetchPrediction } from './modules/api.js';
-import { initMap, renderChoropleth, switchLayer, highlightProvince } from './modules/mapEngine.js';
-import { renderActualVsPred, renderResidual } from './modules/chartEngine.js';
+import { setRanges, LAYER_CONFIG } from './modules/config.js';
+import { loadProvinces, loadGeoJSON, loadGrid, joinDataToGeoJSON } from './modules/api.js';
 import {
-  showLoader, showError,
-  initViewSwitcher,
+  initMap, renderChoropleth, switchLayer, highlightProvince,
+  setHeatVisible, setHeatOpacity, setChoroVisible, invalidateSize,
+} from './modules/mapEngine.js';
+import { renderRanking, renderMonthly } from './modules/chartEngine.js';
+import {
+  showLoader, showError, initViewSwitcher, initTabs, initLayerControls,
   renderMetricCards, renderProvinceList, highlightListItem,
-  renderSidebarDetail, resetSidebar,
-  populatePredictDropdown, initSliders,
-  renderPredictResult,
-  downloadPDF, downloadExcel,
+  renderSidebarDetail, resetSidebar, renderPointPanel, nationalMonthly,
+  initCalculator, setCalcProvince, setCalcPoint, downloadPDF, downloadExcel,
 } from './modules/uiController.js';
 
 // ===================================================================
@@ -30,178 +27,111 @@ import {
 // ===================================================================
 document.addEventListener('DOMContentLoaded', async () => {
   console.info('[APP] Bootstrap start ...');
+  showLoader(true, 'Mengunduh data provinsi, batas wilayah, dan grid surya ...');
 
-  // ── 1. Health Check ──
-  showLoader(true, 'Memeriksa koneksi ke backend ...');
-  const health = await healthCheck();
-  if (!health.ok) {
-    showError(
-      'Backend tidak tersedia',
-      `Pastikan server FastAPI sudah berjalan:<br>
-       <code style="display:block;margin-top:8px;padding:8px;background:#0F172A;color:#7DD3FC;border-radius:6px">
-         cd backend &amp;&amp; python main.py
-       </code>
-       <small style="opacity:.7">${health.message || ''}</small>`
-    );
-    return;
-  }
-  console.info('[APP] Backend OK →', health.model_config);
-
-  // ── 2. Fetch Data ──
-  showLoader(true, 'Mengunduh data prediksi (34 provinsi) ...');
-  let apiData, geojson;
+  let apiData, geojson, gridMeta;
   try {
-    [apiData, geojson] = await Promise.all([
-      fetchAllResults(),
-      loadGeoJSON(),
-    ]);
+    [apiData, geojson, gridMeta] = await Promise.all([loadProvinces(), loadGeoJSON(), loadGrid()]);
   } catch (err) {
-    showError('Gagal memuat data', err.message);
+    showError('Gagal memuat data',
+      `Pastikan folder <code>frontend/data/</code> berisi hasil <code>backend/prepare_data.py</code>
+       dan situs dibuka lewat server (bukan file://).<br><small style="opacity:.7">${err.message}</small>`);
     return;
   }
+  setRanges(gridMeta.range);
 
-  // Gabungkan ke GeoJSON
   showLoader(true, 'Menggabungkan data ke peta ...');
-  const joinedGeoJSON = joinDataToGeoJSON(geojson, apiData);
-
-  // Simpan ke state
+  const joined = joinDataToGeoJSON(geojson, apiData);
   StateManager.set('globalData', apiData);
-  StateManager.set('geojson',    joinedGeoJSON);
+  StateManager.set('geojson', joined);
 
-  // ── 3. Init Map ──
   showLoader(true, 'Merender peta ...');
   initMap('map-container');
-  renderChoropleth(joinedGeoJSON);
+  renderChoropleth(joined);
 
-  // ── 4. Render Macro Charts (right sidebar) ──
-  renderActualVsPred('chart-avp',      apiData);
-  renderResidual('chart-residual', apiData);
-
-  // ── 5. Render Metric Cards ──
-  renderMetricCards(apiData);
-
-  // ── 6. Init UI Components ──
-  initViewSwitcher();
-  renderProvinceList(apiData, (prov) => StateManager.set('selectedProvince', prov));
-  populatePredictDropdown(apiData);
-  initSliders();
-  _bindPredictForm(apiData);
-  _bindDownloadButtons(apiData);
-
-  // ── 7. StateManager Listeners ──
+  const layer = StateManager.get('activeLayer');
+  initTabs();
+  initViewSwitcher(id => { StateManager.set('activeView', id); if (id === 'peta') setTimeout(invalidateSize, 50); });
+  initLayerControls({
+    onLayer:   k => StateManager.set('activeLayer', k),
+    onHeat:    setHeatVisible,
+    onChoro:   setChoroVisible,
+    onOpacity: setHeatOpacity,
+  });
+  _refreshLayerViews(apiData, layer);
+  initCalculator(apiData);
+  _refreshMonthly(apiData);
+  _bindButtons(apiData);
   _wireStateListeners(apiData);
 
-  // ── 8. Done ──
   showLoader(false);
   StateManager.set('isReady', true);
   console.info('[APP] Ready ✓');
 });
 
 // ===================================================================
-// Wire StateManager Listeners
+// Komponen yang bergantung pada layer aktif
 // ===================================================================
-function _wireStateListeners(allData) {
-  // Provinsi diklik (dari peta atau list)
-  StateManager.on('selectedProvince', (prov) => {
+function _refreshLayerViews(data, layer) {
+  renderMetricCards(data, layer);
+  renderProvinceList(data, layer, prov => StateManager.set('selectedProvince', prov));
+  renderRanking('chart-rank', data, layer, StateManager.get('selectedProvince')?.provinsi);
+  document.getElementById('rank-layer').textContent = `${LAYER_CONFIG[layer].short} · ${LAYER_CONFIG[layer].unit}`;
+}
+
+function _refreshMonthly(data) {
+  const prov = StateManager.get('selectedProvince'), pt = StateManager.get('selectedPoint');
+  const series = [{ label: 'Rata-rata provinsi', data: nationalMonthly(data), color: '#64748B', dashed: true }];
+  if (prov) series.unshift({ label: prov.provinsi, data: prov.pvout_bulanan, color: '#EA580C' });
+  if (pt)   series.push({ label: 'Titik peta', data: pt.monthly, color: '#2563EB' });
+  renderMonthly('chart-monthly', series);
+}
+
+// ===================================================================
+// StateManager Listeners
+// ===================================================================
+function _wireStateListeners(data) {
+  StateManager.on('activeLayer', layer => {
+    switchLayer(layer);
+    _refreshLayerViews(data, layer);
+    const p = StateManager.get('selectedProvince');
+    if (p) { renderSidebarDetail(p, data, layer); highlightListItem(p.provinsi); }
+  });
+
+  StateManager.on('selectedProvince', prov => {
     if (!prov) { resetSidebar(); return; }
-
-    // Update sidebar detail
-    renderSidebarDetail(prov, allData);
+    const layer = StateManager.get('activeLayer');
+    renderSidebarDetail(prov, data, layer);
     highlightListItem(prov.provinsi);
-
-    // Highlight di peta
     highlightProvince(prov.provinsi);
-
-    // Highlight chart scatter
-    renderActualVsPred('chart-avp', allData, prov.provinsi);
-
-    // Auto-switch ke tab detail di sidebar kanan
-    _activateSidebarTab('detail');
-
-    // Auto-fill form prediksi (hanya update, tidak switch view)
-    _syncPredictForm(prov, allData);
+    renderRanking('chart-rank', data, layer, prov.provinsi);
+    _refreshMonthly(data);
+    document.getElementById('tab-btn-detail')?.click();
+    setCalcProvince(prov);
   });
-}
 
-function _activateSidebarTab(tabId) {
-  const btn = document.getElementById(`tab-btn-${tabId}`);
-  if (btn) btn.click();
-}
-
-// ===================================================================
-// Prediksi Form
-// ===================================================================
-function _syncPredictForm(prov, allData) {
-  const idx = allData.findIndex(d => d.provinsi === prov.provinsi);
-  _setVal('f-prov-idx',  idx);
-  _setVal('f-prov-select', idx);
-  _setSlider('f-rain',   prov.curah_hujan,  'lv-rain',   false);
-  _setSlider('f-suhu',   prov.suhu_minimum, 'lv-suhu',   true);
-  _setSlider('f-lembab', prov.kelembaban,   'lv-lembab', true);
-  _setSlider('f-ntp',    prov.ntp,          'lv-ntp',    true);
-  _setSlider('f-sun',    prov.penyinaran,   'lv-sun',    true);
-}
-
-function _bindPredictForm(allData) {
-  const form = document.getElementById('predict-form');
-  if (!form) return;
-
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const btn = form.querySelector('[type="submit"]');
-    if (btn) btn.disabled = true;
-
-    document.getElementById('predict-loader')?.classList.remove('d-none');
-    document.getElementById('predict-empty')?.classList.add('d-none');
-    document.getElementById('predict-result')?.classList.add('d-none');
-
-    try {
-      const payload = {
-        province_index:     parseInt(_getVal('f-prov-idx') || 0),
-        jumlah_curah_hujan: parseFloat(_getVal('f-rain')),
-        suhu_minimum:       parseFloat(_getVal('f-suhu')),
-        kelembaban_avg:     parseFloat(_getVal('f-lembab')),
-        nilai_tukar_petani: parseFloat(_getVal('f-ntp')),
-        penyinaran:         parseFloat(_getVal('f-sun')),
-        mc_samples:         parseInt(_getVal('f-mc') || 1000),
-      };
-      const result = await fetchPrediction(payload);
-      
-      renderPredictResult(result);
-    } catch (err) {
-      document.getElementById('predict-loader')?.classList.add('d-none');
-      alert(`Prediksi gagal: ${err.message}`);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+  StateManager.on('selectedPoint', pt => {
+    renderPointPanel(pt);
+    setCalcPoint(pt, false);
+    _refreshMonthly(data);
   });
 }
 
 // ===================================================================
-// Download Buttons
+// Tombol
 // ===================================================================
-function _bindDownloadButtons(allData) {
-  document.getElementById('btn-dl-pdf')?.addEventListener('click', () => downloadPDF(allData));
-  document.getElementById('btn-dl-excel')?.addEventListener('click', () => downloadExcel(allData));
+function _bindButtons(data) {
+  document.getElementById('btn-dl-pdf')?.addEventListener('click', () => downloadPDF(data));
+  document.getElementById('btn-dl-excel')?.addEventListener('click', () => downloadExcel(data));
+  document.getElementById('btn-to-calc')?.addEventListener('click', () => {
+    const p = StateManager.get('selectedProvince'); if (p) setCalcProvince(p);
+    document.getElementById('nav-kalkulator')?.click();
+  });
+  document.getElementById('btn-pt-calc')?.addEventListener('click', () => {
+    const pt = StateManager.get('selectedPoint'); if (pt) setCalcPoint(pt, true);
+    document.getElementById('nav-kalkulator')?.click();
+  });
 }
 
-// ===================================================================
-// Micro-helpers (hanya dipakai di app.js)
-// ===================================================================
-function _setVal(id, val) {
-  const el = document.getElementById(id);
-  if (el) el.value = val;
-}
-
-function _getVal(id) {
-  return document.getElementById(id)?.value ?? '';
-}
-
-function _setSlider(inputId, val, labelId, decimal = true) {
-  const input = document.getElementById(inputId);
-  const label = document.getElementById(labelId);
-  if (input) input.value = val;
-  if (label) label.textContent = decimal
-    ? Number(val).toFixed(1)
-    : Number(val).toLocaleString('id-ID');
-}
+// Kotak cari di topbar membuka daftar provinsi
+document.getElementById('search-prov').addEventListener('focus', () => document.getElementById('tab-btn-list').click());
